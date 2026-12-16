@@ -1,4 +1,4 @@
-/* global R5 */
+/* global R5, AbortSignal, fetch */
 
 module.exports = Mailer;
 
@@ -8,14 +8,22 @@ if (!global.R5) {
   };
 }
 
-let mailgun = require('mailgun-js');
+// Messages go straight to Mailgun's REST API with Node's own fetch. mailgun-js used to do this, but
+// its proxy agents replaced https.get for the whole process with a version that drops the options
+// argument, which broke every other library's https.get(url, options) call, such as the Apple
+// sign-in key download in the api
+const MAILGUN_API = 'https://api.mailgun.net/v3';
+const SEND_TIMEOUT = 15000;
+
+// Our own fields, which mailgun-js used to send along and Mailgun ignored
+const INTERNAL_FIELDS = ['prepared', 'subtitle', 'title'];
 
 // Constructors
 
 function Mailer (domain, key, live = false) {
   this.live = live;
   if (live) {
-    this.client = mailgun({ domain: domain, apiKey: key });
+    this.client = mailgun_client(domain, key);
   }
   this.queued = [];
   this.timeout = false;
@@ -54,7 +62,7 @@ Mailer.prototype = {
 
     if (this.live || is_admin) {
       try {
-        const body = await this.client.messages().send(message);
+        const body = await this.client.send(message);
         R5.out.log(body);
       }
       catch (err) {
@@ -70,6 +78,50 @@ Mailer.prototype = {
 };
 
 // Private Methods
+
+function mailgun_client (domain, key) {
+  const authorization = `Basic ${Buffer.from(`api:${key}`).toString('base64')}`;
+
+  return {
+    send: async function (message) {
+      const response = await fetch(`${MAILGUN_API}/${domain}/messages`, {
+        body: message_form(message),
+        headers: { authorization },
+        method: 'POST',
+        signal: AbortSignal.timeout(SEND_TIMEOUT)
+      });
+      const text = await response.text();
+      const body = parse_json(text);
+
+      if (!response.ok) {
+        throw new Error(`Mailgun answered ${response.status}: ${(body && body.message) || text}`);
+      }
+      return body || text;
+    }
+  };
+}
+
+// Form-encoded as mailgun-js did: a list becomes one field per entry, and an unset field is left out
+function message_form (message) {
+  const form = new URLSearchParams();
+
+  Object.entries(message).forEach(([name, value]) => {
+    if (INTERNAL_FIELDS.includes(name) || value === undefined || value === null) {
+      return;
+    }
+    [].concat(value).forEach((entry) => form.append(name, entry));
+  });
+  return form;
+}
+
+function parse_json (text) {
+  try {
+    return JSON.parse(text);
+  }
+  catch (err) {
+    return null;
+  }
+}
 
 async function send_queued (mailer) {
   let last_message;

@@ -1,8 +1,8 @@
 /* eslint-env mocha */
 const chai = require('chai');
 const { expect } = chai;
+const https = require('https');
 const sinon = require('sinon');
-const proxyquire = require('proxyquire');
 
 chai.use(require('sinon-chai'));
 chai.use(require('chai-as-promised'));
@@ -14,22 +14,26 @@ describe('Mailer', () => {
   const time_interval = 0;
   let sandbox;
   let message;
-  let send;
-  let mailgunLib;
+  let fetch;
   let Mailer;
   let mailer;
-  
+
   function delay (ms) {
     return new Promise((res) => setTimeout(res, ms));
   }
-  
+
+  function answer (status, text) {
+    return { ok: status >= 200 && status < 300, status, text: async () => text };
+  }
+
+  // The form fields of the nth message posted to Mailgun
+  function posted (n = 0) {
+    return fetch.args[n][1].body;
+  }
+
   function inject () {
-    mailgunLib = sandbox.stub().returns({
-      messages: () => ({ send }),
-    });
-    Mailer = proxyquire('../index', {
-      'mailgun-js': mailgunLib,
-    });
+    fetch = sandbox.stub(global, 'fetch').resolves(answer(200, JSON.stringify({ id: '<id@domain>', message: 'Queued. Thank you.' })));
+    Mailer = require('../index');
     mailer = new Mailer(domain, key, live);
     mailer.time_interval = time_interval;
   }
@@ -37,12 +41,18 @@ describe('Mailer', () => {
   beforeEach(function () {
     sandbox = sinon.createSandbox();
     message = { text: 'test message' };
-    send = sandbox.stub().resolves();
     inject();
   });
-  
+
   afterEach(function () {
     sandbox.restore();
+  });
+
+  it('leaves https.get as node made it, which mailgun-js replaced for the whole process', function () {
+    const original_get = https.get;
+    delete require.cache[require.resolve('../index')];
+    require('../index');
+    expect(https.get).to.equal(original_get);
   });
 
   it('constructs', function () {
@@ -52,17 +62,13 @@ describe('Mailer', () => {
       timeout: false,
       time_interval,
     }).forEach(([k, v]) => expect(mailer[k]).to.eql(v));
-    expect(mailer.client.messages()).to.eql({ send });
-    expect(mailgunLib).to.have.been.calledWith({
-      domain,
-      apiKey: key,
-    });
+    expect(mailer.client.send).to.be.a('function');
   });
 
   it('constructs for dev by default', function () {
     mailer = new Mailer();
     expect(mailer.live).to.be.false;
-    expect(mailgunLib).to.have.been.calledOnce; // not twice — client not initialized in dev
+    expect(mailer.client).to.be.undefined; // no client in dev
   });
   
   it('queues', function () {
@@ -107,14 +113,30 @@ describe('Mailer', () => {
 
   it('sends', async function () {
     await mailer.send(message);
-    expect(send).to.have.been.calledWith(message);
+    const [url, request] = fetch.args[0];
+    expect(url).to.eql('https://api.mailgun.net/v3/domain/messages');
+    expect(request.method).to.eql('POST');
+    expect(request.headers.authorization).to.eql(`Basic ${Buffer.from('api:key').toString('base64')}`);
+    expect(posted().get('to')).to.eql('admin@funnode.com');
+    expect(posted().get('text')).to.eql('test message');
   });
 
-  it('prepares message before sending', async function () {
+  it('logs what Mailgun answered', async function () {
+    const log = sandbox.stub(global.R5.out, 'log');
     await mailer.send(message);
-    expect(send.args[0][0]).to.have.keys([
-      'title', 'subject', 'from', 'to', 'text', 'prepared', 'html',
-    ]);
+    expect(log).to.have.been.calledWith({ id: '<id@domain>', message: 'Queued. Thank you.' });
+  });
+
+  it('prepares message before sending, and leaves our own fields out of what it posts', async function () {
+    await mailer.send(message);
+    expect([...new Set(posted().keys())].sort()).to.eql(['from', 'html', 'subject', 'text', 'to']);
+    expect(posted().get('html')).to.contain('test message');
+  });
+
+  it('posts each entry of a list as its own field', async function () {
+    message.bcc = ['one@mail.com', 'two@mail.com'];
+    await mailer.send(message);
+    expect(posted().getAll('bcc')).to.eql(['one@mail.com', 'two@mail.com']);
   });
 
   it('skips preparing message if already prepared before sending', async function () {
@@ -127,26 +149,42 @@ describe('Mailer', () => {
       text: 'text',
       prepared: true,
     };
-    await mailer.send(message);
-    expect(send.args[0][0].title).to.eql(title);
+    const sent = await mailer.send(message);
+    expect(sent.title).to.eql(title);
+    expect(posted().get('subject')).to.eql('subject');
   });
 
   it('skips sending empty message', async function () {
     await mailer.send();
-    expect(send).to.not.have.been.called;
+    expect(fetch).to.not.have.been.called;
   });
 
   it('skips sending in dev', async function () {
     mailer = new Mailer(domain, key, false);
     await mailer.send(message);
-    expect(send).to.not.have.been.called;
+    expect(fetch).to.not.have.been.called;
   });
 
-  it('fails to send and continues running', async function () {
-    send = sandbox.stub().rejects({ error: 'error' });
-    inject();
+  it('logs what Mailgun refused and continues running', async function () {
+    const error = sandbox.stub(global.R5.out, 'error');
+    fetch.resolves(answer(401, 'Forbidden'));
+    const sent = await mailer.send(message);
+    expect(sent.text).to.eql('test message');
+    expect(error.args[0][0].message).to.eql('Mailgun answered 401: Forbidden');
+  });
+
+  it('logs the message Mailgun gives with a refusal', async function () {
+    const error = sandbox.stub(global.R5.out, 'error');
+    fetch.resolves(answer(400, JSON.stringify({ message: "'to' parameter is missing" })));
     await mailer.send(message);
-    expect(send).to.have.been.calledWith(message);
+    expect(error.args[0][0].message).to.eql("Mailgun answered 400: 'to' parameter is missing");
+  });
+
+  it('fails to reach Mailgun and continues running', async function () {
+    const error = sandbox.stub(global.R5.out, 'error');
+    fetch.rejects(new Error('fetch failed'));
+    await mailer.send(message);
+    expect(error.args[0][0].message).to.eql('fetch failed');
   });
 
   it('consumes queue', async function () {
